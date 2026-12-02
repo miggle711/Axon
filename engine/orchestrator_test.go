@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -621,6 +622,9 @@ func TestAgentCall_ErrorCases(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected an error for an unregistered agent, got none")
 		}
+		if !errors.Is(err, ErrUnknownAgent) {
+			t.Errorf("expected ErrUnknownAgent (#77), got: %v", err)
+		}
 	})
 
 	t.Run("missing output_step", func(t *testing.T) {
@@ -633,6 +637,9 @@ func TestAgentCall_ErrorCases(t *testing.T) {
 		_, err := orchestrator.CreateRun(context.Background(), AgentDefinition{Name: "parent", Steps: agentCallStep()}, "start")
 		if err == nil {
 			t.Fatal("expected an error for a child agent with no output_step, got none")
+		}
+		if !errors.Is(err, ErrSpawnFailed) {
+			t.Errorf("expected ErrSpawnFailed (#77), got: %v", err)
 		}
 	})
 

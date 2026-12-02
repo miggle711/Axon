@@ -152,6 +152,18 @@ func (s *Server) createRunHandler(c *gin.Context) {
 			c.JSON(400, ErrorResponse{Error: err.Error(), Code: 400})
 			return
 		}
+		// An agent (or an agent_call's target) that doesn't exist, or
+		// can't be called as a sub-agent, is also the caller's mistake:
+		// the definition parsed fine, but using it failed (#77). The
+		// error text only ever names the agent/step, never internals.
+		if errors.Is(err, engine.ErrUnknownAgent) {
+			c.JSON(404, ErrorResponse{Error: err.Error(), Code: 404})
+			return
+		}
+		if errors.Is(err, engine.ErrSpawnFailed) {
+			c.JSON(400, ErrorResponse{Error: err.Error(), Code: 400})
+			return
+		}
 		c.JSON(500, ErrorResponse{Error: "Failed to create run", Code: 500})
 		return
 	}
