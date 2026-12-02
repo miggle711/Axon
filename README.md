@@ -74,8 +74,8 @@ Four parts:
 - **queue**: a Redis-backed job queue: enqueue, dequeue, ack/nack, retries with a
   cap, then permanent failure.
 - **engine**: the orchestrator. Loads agent definitions, walks the DAG, enqueues
-  the next runnable step(s), and advances the run when the queue tells it a step
-  finished (or failed for good).
+  the next runnable step(s), and advances the run when a worker reports that a step
+  finished (or failed for good, after the queue's retries ran out).
 - **worker**: polls the queue, dispatches each job to a tool, an LLM, or a
   supervisor decision, then reports the result back to the engine.
 - **cli**: a thin HTTP client for the engine's API (`axon run`, `axon status`).
@@ -84,24 +84,43 @@ Four parts:
 sequenceDiagram
     participant Client as cli / curl
     participant Engine as engine
+    participant Store as redis (run state)
     participant Queue as queue
     participant Worker as worker
 
     Client->>Engine: POST /runs
-    Engine->>Queue: enqueue next runnable step(s)
+    Engine->>Queue: enqueue the steps with no dependencies
+    Engine->>Store: save run
+    Engine-->>Client: 201 + run
+
     loop poll
         Worker->>Queue: GET /jobs/next
     end
     Queue-->>Worker: job
-    Worker->>Worker: run tool / call Groq
-    Worker->>Engine: POST /webhook/complete
-    Engine->>Queue: enqueue the step(s) this unblocked
+    Worker->>Worker: run tool / call LLM provider
+
+    alt step succeeded
+        Worker->>Queue: ack job
+        Worker->>Engine: POST /webhook/complete
+        Engine->>Store: load run state
+        Engine->>Queue: enqueue the step(s) this unblocked
+        Engine->>Store: save what changed
+    else step failed
+        Worker->>Queue: nack job (queue retries, up to a cap)
+        Note over Worker,Engine: only once retries are exhausted:
+        Worker->>Engine: POST /webhook/failed
+        Engine->>Store: mark run failed
+    end
+
     Client->>Engine: GET /runs/:id
+    Engine->>Store: load run
+    Engine-->>Client: run
 ```
 
 The engine never runs a step itself as it only decides what's runnable next. The
 worker never knows about the DAG, it just executes one job at a time and reports
-back.
+back. Run state lives in Redis alongside the queue's own data; see
+[Design notes](#design-notes) for how it's laid out.
 
 ## Step types
 
@@ -377,6 +396,42 @@ redis-server --port 6379
 (cd engine && go run ./cmd --agents agents --port 8000 --queue http://localhost:8080 --redis redis://localhost:6379)
 (cd worker && go run ./cmd --queue http://localhost:8080 --engine http://localhost:8000)
 ```
+
+## Design notes
+
+### How a run is stored
+
+A run's state is split across Redis keys by how each part changes, so a step
+completion only writes what actually changed instead of re-saving the whole run:
+
+| Key | Type | Holds | Written |
+|---|---|---|---|
+| `run:<id>` | string (JSON) | status, parent link, supervisor state, timestamps | every save |
+| `run:<id>:steps` | string (JSON) | the agent's steps, snapshotted at creation | once; cached in-process |
+| `run:<id>:step_results`, `:enqueued_steps` | hash | step output / job ID per step | only new or changed entries |
+| `run:<id>:completed_steps`, `:skipped_steps` | list | step IDs | appended as they happen |
+| `run:<id>:events` | list | the timeline behind `GET /runs/:id/events` | appended as they happen |
+| `runs:by_time`, `runs:by_agent:<name>`, `runs:by_status:<status>` | sorted sets | top-level run IDs, for `GET /runs` | every save |
+
+The sorted sets are why `GET /runs` never needs a `KEYS` scan. Runs saved before they
+existed are indexed once at engine startup, and runs saved before step results moved
+into hashes are migrated the first time they are saved again.
+
+On a linear chain of 400 steps against real Redis, finishing the whole chain went from
+1337 ms to about 400 ms with this layout, and the cost per step stays roughly flat
+(0.7 ms at 50 steps, 1.0 ms at 400) instead of growing several-fold.
+
+### Known limits
+
+- **Each webhook still reads the run's whole state back** (raw hash and list reads, no
+  JSON). That is linear in the run's size, which is invisible at the size agents are
+  today, but it means a run with thousands of steps would still slow down as it grows.
+  Fixing that properly means loading only the dependents of the step that just finished.
+- **One engine instance per run at a time.** Concurrent webhooks for the same run are
+  serialized by an in-process lock, not a distributed one, so running several engine
+  replicas against the same Redis is not yet safe.
+- **Tools are compiled into the worker** (plus subprocess tools); agents are hand-written
+  JSON. Tracked in the issues as easier tool and agent authoring.
 
 ## Tests
 
