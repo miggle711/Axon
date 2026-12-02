@@ -12,6 +12,61 @@ Agents are defined as JSON, not code: a DAG of steps (tool calls, LLM calls,
 conditionals, sub-agent calls, and LLM-supervised loops) that the engine drives to
 completion by enqueuing work and reacting to results as they come back.
 
+## Performance
+
+100 runs submitted at once, each a 3-step pipeline (`tool_call` → `llm_call` →
+`tool_call`), against 1, 2 and 4 workers:
+
+| Workers | Throughput | p50 run latency | p95 run latency |
+|---|---|---|---|
+| 1 | 8.8 runs/s | 5.7 s | 10.7 s |
+| 2 | 17.8 runs/s | 2.7 s | 5.3 s |
+| 4 | 34.5 runs/s | 1.5 s | 2.7 s |
+
+Throughput scales close to linearly with workers (4 workers ≈ 3.9× one), which is
+what you want from a queue: the engine and queue are not the bottleneck at this
+scale, the workers are. No run failed.
+
+How to read these: a laptop (arm64, one machine, local Redis), the LLM step uses
+the worker's `stub` provider with a fixed 100 ms delay standing in for a real
+model call, and workers poll every 50 ms. It measures Axon's own overhead and
+scaling, not Groq's speed. Reproduce with `./bench/run.sh` (it starts its own
+throwaway Redis, queue, engine and workers on private ports; `RUNS`,
+`STUB_LATENCY`, `POLL_INTERVAL` and `WORKER_COUNTS` are overridable).
+
+## Demo
+
+With the stack running (see [Running locally](#running-locally)), no API keys needed
+when the worker is started with `-llm-provider stub`:
+
+```console
+$ axon run greeter_caller world
+Run created: 01a2365b-daf8-7bcb-9cd6-ce445b49e2dd
+
+$ axon status 01a2365b-daf8-7bcb-9cd6-ce445b49e2dd
+Run:    01a2365b-daf8-7bcb-9cd6-ce445b49e2dd
+Agent:  greeter_caller
+Status: completed
+
+Steps:
+  [x] call_greeter (completed)
+        Hello, world!
+  [x] after_greeting (completed)
+        greeter said: Hello, world!
+
+Result:
+greeter said: Hello, world!
+```
+
+`greeter_caller` calls the `greeter` agent as a child run (`agent_call`), then uses its
+result: two runs, one DAG. Asking for an agent that doesn't exist fails with a
+clear error rather than a generic one:
+
+```console
+$ curl -s -X POST localhost:8000/runs -d '{"agent_name":"nope","input":"x"}'
+{"error":"unknown agent \"nope\"","code":404}
+```
+
 ## Architecture
 
 Four parts:
@@ -235,7 +290,7 @@ This starts Redis, the queue, the engine, and a worker, wired together. The engi
 is reachable at `http://localhost:8000`, the queue at `http://localhost:8080`.
 
 Tool calls that need a real API key (`tavily_search`, and any `llm_call`/`supervisor`
-step, which use Groq) need `TAVILY_API_KEY`/`GROQ_API_KEY` set for the worker. Copy
+step, which use Groq by default) need `TAVILY_API_KEY`/`GROQ_API_KEY` set for the worker. Copy
 `.env.example` to `.env` and fill in real values before starting the stack; without
 it the worker still runs, it just warns and rejects jobs that need a key it doesn't
 have.
@@ -257,6 +312,22 @@ go run ./cmd status <run_id>
 go run ./cmd list
 go run ./cmd init --type conditional --name my_agent
 ```
+
+### LLM providers
+
+The worker talks to models through a small interface (`worker/llm.Client`:
+`Complete` for free text, `Decide` for a constrained choice). Groq is one
+implementation; a `stub` provider is another, which never touches the network and
+answers deterministically after an optional delay. Pick one when starting the worker:
+
+```sh
+go run ./cmd -llm-provider groq                          # default, needs GROQ_API_KEY
+go run ./cmd -llm-provider stub -stub-latency 100ms      # no key, simulated latency
+```
+
+(or set `LLM_PROVIDER`). Adding a provider means implementing the two methods and
+adding a case to `llm.New`. The stub is what makes the benchmark above and the
+engine's end-to-end behavior reproducible without an API key or rate limits.
 
 ### Debugging a run
 
