@@ -68,6 +68,10 @@ type AgentDefinition struct {
 
 // the execution state of a workflow run (session)
 type Run struct {
+	// persisted is storage bookkeeping (what RedisRunStore already has
+	// for this Run), never serialized; see persistedState.
+	persisted *persistedState
+
 	ID        string `json:"id"`
 	AgentName string `json:"agent_name"`
 	UserInput string `json:"user_input"`
