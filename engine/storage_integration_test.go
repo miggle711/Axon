@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 )
@@ -18,7 +19,11 @@ import (
 
 func newIntegrationRunStore(t *testing.T) *RedisRunStore {
 	t.Helper()
-	store, err := NewRedisRunStore("redis://localhost:6379")
+	url := os.Getenv("REDIS_URL")
+	if url == "" {
+		url = "redis://localhost:6379"
+	}
+	store, err := NewRedisRunStore(url)
 	if err != nil {
 		t.Skipf("could not connect to Redis: %v", err)
 	}
@@ -253,4 +258,56 @@ func equalStringSlices(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestRedisRunStore_BackfillIndexes covers #65: a run written by an
+// older engine (only its run:<id> key, no index entries) must become
+// visible to ListRuns after BackfillIndexes, and a second call must be
+// a harmless no-op.
+func TestRedisRunStore_BackfillIndexes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	store := newIntegrationRunStore(t)
+	ctx := context.Background()
+
+	suffix := time.Now().Format("150405.000000")
+	agent := "backfill_agent_" + suffix
+	topID := "bf-top-" + suffix
+	childID := "bf-child-" + suffix
+
+	for _, run := range []*Run{
+		{ID: topID, AgentName: agent, Status: "completed", CreatedAt: time.Now()},
+		{ID: childID, AgentName: agent, Status: "completed", CreatedAt: time.Now(), ParentRunID: topID},
+	} {
+		data, err := json.Marshal(run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Written directly, bypassing SaveRun, to mimic a pre-index run.
+		if err := store.client.Set(ctx, runKey(run.ID), data, 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	before, err := store.ListRuns(ctx, ListRunsOptions{AgentName: agent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 0 {
+		t.Fatalf("precondition: expected legacy run to be unlisted, got %d", len(before))
+	}
+
+	for i := 0; i < 2; i++ { // second pass proves idempotency
+		if _, err := store.BackfillIndexes(ctx); err != nil {
+			t.Fatalf("BackfillIndexes pass %d failed: %v", i+1, err)
+		}
+		got, err := store.ListRuns(ctx, ListRunsOptions{AgentName: agent, Status: "completed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].ID != topID {
+			t.Fatalf("pass %d: expected only the top-level run %s, got %v", i+1, topID, got)
+		}
+	}
 }
