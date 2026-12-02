@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"os"
@@ -23,6 +24,15 @@ func main() {
 	if err != nil {
 		logger.Error("failed to connect to Redis", "error", err)
 		os.Exit(1)
+	}
+
+	// Index any runs saved before the listing indexes existed (#65).
+	// Idempotent, so safe on every start; a failure only means old runs
+	// stay unlisted, not that the engine can't serve traffic.
+	if n, err := store.BackfillIndexes(context.Background()); err != nil {
+		logger.Warn("run index backfill failed, older runs may be missing from GET /runs", "indexed", n, "error", err)
+	} else {
+		logger.Info("run index backfill complete", "runs_indexed", n)
 	}
 
 	queueClient := engine.NewQueueClient(*queueURL)

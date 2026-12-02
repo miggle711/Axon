@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -143,6 +144,62 @@ func (s *RedisRunStore) SaveRun(ctx context.Context, run *Run) error {
 
 	_, err = pipe.Exec(ctx)
 	return err
+}
+
+// BackfillIndexes populates runs:by_time, runs:by_agent:* and
+// runs:by_status:* for runs saved before those indexes existed, which
+// are otherwise reachable via GET /runs/:id but invisible to ListRuns
+// (#65). It SCANs (never KEYS, which blocks Redis) for run:<id> keys,
+// skips the auxiliary keys (run:<id>:steps, :events, ...), applies the
+// same top-level-only rule SaveRun does, and ZADDs each run with the
+// same score SaveRun would have used. ZADD is idempotent, so this is
+// safe to run on every startup and to run concurrently with live
+// traffic; it only ever adds entries for a run's *current* status, so
+// a run SaveRun is mid-way through updating can't be left in two sets
+// (SaveRun's own ZREM-then-ZADD runs in one transaction). Returns how
+// many runs were indexed.
+func (s *RedisRunStore) BackfillIndexes(ctx context.Context) (int, error) {
+	indexed := 0
+	var cursor uint64
+	for {
+		keys, next, err := s.client.Scan(ctx, cursor, "run:*", 500).Result()
+		if err != nil {
+			return indexed, err
+		}
+		for _, key := range keys {
+			// run:<id> has exactly one colon; run:<id>:steps etc. have two.
+			if strings.Count(key, ":") != 1 {
+				continue
+			}
+			data, err := s.client.Get(ctx, key).Bytes()
+			if err == redis.Nil {
+				continue // expired/deleted between SCAN and GET
+			}
+			if err != nil {
+				return indexed, err
+			}
+			var run Run
+			if err := json.Unmarshal(data, &run); err != nil {
+				return indexed, fmt.Errorf("backfill: %s: %w", key, err)
+			}
+			if run.ParentRunID != "" || run.ID == "" {
+				continue
+			}
+			score := float64(run.CreatedAt.UnixNano())
+			pipe := s.client.TxPipeline()
+			pipe.ZAdd(ctx, runsByTimeKey(), redis.Z{Score: score, Member: run.ID})
+			pipe.ZAdd(ctx, runsByAgentKey(run.AgentName), redis.Z{Score: score, Member: run.ID})
+			pipe.ZAdd(ctx, runsByStatusKey(run.Status), redis.Z{Score: score, Member: run.ID})
+			if _, err := pipe.Exec(ctx); err != nil {
+				return indexed, err
+			}
+			indexed++
+		}
+		cursor = next
+		if cursor == 0 {
+			return indexed, nil
+		}
+	}
 }
 
 // AppendEvent pushes one new RunEvent onto runID's event list (see
