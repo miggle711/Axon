@@ -17,6 +17,11 @@ import (
 	"axon-worker/tools"
 )
 
+// pollInterval is how long pollOnce waits after an empty or failed poll.
+// A package var (set from -poll-interval) so pollOnce's signature, and
+// its tests, don't change.
+var pollInterval = time.Second
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx := context.Background()
@@ -25,7 +30,10 @@ func main() {
 	queueURL := flag.String("queue", "http://localhost:8080", "Queue service URL")
 	engineURL := flag.String("engine", "http://localhost:8000", "Engine service URL")
 	groqModel := flag.String("model", "openai/gpt-oss-120b", "Groq model to use for llm_call steps")
+	llmProvider := flag.String("llm-provider", envOr("LLM_PROVIDER", llm.ProviderGroq), "LLM provider for llm_call and supervisor steps: groq or stub (env LLM_PROVIDER)")
+	stubLatency := flag.Duration("stub-latency", 0, "Simulated per-call latency for -llm-provider=stub")
 	subprocessToolsDir := flag.String("subprocess-tools", "subprocess_tools", "Directory of subprocess tool config files (see #42)")
+	flag.DurationVar(&pollInterval, "poll-interval", time.Second, "How long to wait before polling again when the queue is empty or errors")
 	flag.Parse()
 
 	httpClient := &http.Client{Timeout: 10 * time.Second}
@@ -55,17 +63,30 @@ func main() {
 		worker.JobTypeToolCall: newToolCallRunner(toolRegistry),
 	}
 
-	if apiKey := os.Getenv("GROQ_API_KEY"); apiKey != "" {
-		groqClient := llm.NewGroqClient(apiKey, *groqModel, httpClient)
-		runners[worker.JobTypeLLMCall] = newLLMRunner(groqClient)
-		// supervisor steps use Decide, not Complete: the model is
-		// constrained (via Groq's JSON mode) to answer with one of
-		// payload.Options or "done", instead of free text the engine
-		// then has to exact-match against unaided (#39's finding:
-		// prompt-only constraint works but has no structural guarantee).
-		runners[worker.JobTypeSupervisor] = newSupervisorRunner(groqClient)
+	llmClient, err := llm.New(llm.Config{
+		Provider:    *llmProvider,
+		APIKey:      os.Getenv("GROQ_API_KEY"),
+		Model:       *groqModel,
+		HTTPClient:  httpClient,
+		StubLatency: *stubLatency,
+	})
+	if err != nil {
+		if *llmProvider == llm.ProviderGroq && os.Getenv("GROQ_API_KEY") == "" {
+			logger.Warn("GROQ_API_KEY not set: llm_call and supervisor jobs will be nacked until it is provided")
+		} else {
+			logger.Error("failed to configure LLM provider", "provider", *llmProvider, "error", err)
+			os.Exit(1)
+		}
 	} else {
-		logger.Warn("GROQ_API_KEY not set: llm_call and supervisor jobs will be nacked until it is provided")
+		logger.Info("LLM provider configured", "provider", *llmProvider)
+		runners[worker.JobTypeLLMCall] = newLLMRunner(llmClient)
+		// supervisor steps use Decide, not Complete: the model is
+		// constrained (via the provider's structured output, e.g.
+		// Groq's JSON mode) to answer with one of payload.Options or
+		// "done", instead of free text the engine then has to
+		// exact-match against unaided (#39's finding: prompt-only
+		// constraint works but has no structural guarantee).
+		runners[worker.JobTypeSupervisor] = newSupervisorRunner(llmClient)
 	}
 
 	for {
@@ -84,19 +105,19 @@ func pollOnce(ctx context.Context, httpClient *http.Client, queueURL, engineURL 
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		logger.Error("failed to poll queue", "error", err)
-		time.Sleep(time.Second)
+		time.Sleep(pollInterval)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusNoContent {
-		time.Sleep(time.Second) // nothing pending, wait before polling again
+		time.Sleep(pollInterval) // nothing pending, wait before polling again
 		return
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		logger.Error("unexpected status from queue", "status", resp.StatusCode)
-		time.Sleep(time.Second)
+		time.Sleep(pollInterval)
 		return
 	}
 
@@ -302,4 +323,11 @@ func newSupervisorRunner(client llm.Client) StepRunner {
 		}
 		return decision, nil
 	}
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
