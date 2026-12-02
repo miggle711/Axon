@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,7 +70,61 @@ const (
 
 type RedisRunStore struct {
 	client *redis.Client
+	steps  *stepsCache
 }
+
+// persistedState records what a Run already has in Redis as of the
+// last GetRun/SaveRun that touched it, so the next SaveRun can write
+// only the difference instead of re-sending everything (#81). It hangs
+// off the Run itself (unexported, so never serialized) because the
+// orchestrator already carries one *Run from its GetRunState to its
+// SaveRun. A Run with no persistedState (freshly created in memory)
+// is simply treated as having nothing persisted yet.
+type persistedState struct {
+	stepsWritten bool
+	results      map[string]string // StepResults entries already in the hash
+	enqueued     map[string]string // EnqueuedSteps entries already in the hash
+}
+
+// stepsCache holds decoded Steps by run ID. Steps is written once at
+// run creation and never changes (see SaveRun), so a cached copy can
+// never go stale, and every webhook for a run would otherwise re-GET
+// and re-decode the full step list. Bounded so a long-lived engine
+// doesn't accumulate every run it ever saw; when full the oldest
+// insertion is dropped. Cached slices are shared between callers and
+// must be treated as read-only (the orchestrator never mutates Steps).
+type stepsCache struct {
+	mu    sync.Mutex
+	max   int
+	m     map[string][]StepDefinition
+	order []string
+}
+
+func newStepsCache(max int) *stepsCache {
+	return &stepsCache{max: max, m: make(map[string][]StepDefinition, max)}
+}
+
+func (c *stepsCache) get(runID string) ([]StepDefinition, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	steps, ok := c.m[runID]
+	return steps, ok
+}
+
+func (c *stepsCache) put(runID string, steps []StepDefinition) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[runID]; !ok {
+		if len(c.order) >= c.max {
+			delete(c.m, c.order[0])
+			c.order = c.order[1:]
+		}
+		c.order = append(c.order, runID)
+	}
+	c.m[runID] = steps
+}
+
+const stepsCacheSize = 1024
 
 func NewRedisRunStore(redisURL string) (*RedisRunStore, error) {
 	opts, err := redis.ParseURL(redisURL)
@@ -77,7 +132,7 @@ func NewRedisRunStore(redisURL string) (*RedisRunStore, error) {
 		return nil, err
 	}
 	client := redis.NewClient(opts)
-	return &RedisRunStore{client: client}, nil
+	return &RedisRunStore{client: client, steps: newStepsCache(stepsCacheSize)}, nil
 }
 
 // SaveRun persists run and keeps three sorted-set indexes in sync so
@@ -97,16 +152,15 @@ func NewRedisRunStore(redisURL string) (*RedisRunStore, error) {
 // correct regardless of what the previous status was, without an
 // extra read to find out.
 //
-// Four fields are deliberately excluded from this call's own blob
+// Six fields are deliberately excluded from this call's own blob
 // (#81), each for its own reason rather than one general "trim the
 // blob" pass:
 //
 //   - Steps is set once in CreateRun and never mutated again for the
-//     life of a run, so rewriting it on every single SaveRun call
-//     (potentially the largest field, the full agent definition) pays
-//     an O(len(Steps)) marshal cost for data that provably never
-//     changed. Written once to its own key via SetNX (a no-op past
-//     the first call), not as part of this blob.
+//     life of a run, so it is written once (SetNX, and only on the
+//     first SaveRun of a Run that hasn't loaded it from Redis) and
+//     read back through a small in-process cache, never re-marshaled
+//     or re-decoded per call.
 //   - Events, CompletedSteps, and SkippedSteps each only ever grow by
 //     appending (nothing ever removes an entry from any of the
 //     three), and each entry is already persisted the instant it's
@@ -114,30 +168,59 @@ func NewRedisRunStore(redisURL string) (*RedisRunStore, error) {
 //     (called from orchestrator.go) - so re-marshaling the whole,
 //     ever-growing slice here on every call would re-persist history
 //     this call never touched.
+//   - StepResults and EnqueuedSteps are only ever added to or
+//     overwritten, never removed, so they are stored as Redis hashes
+//     and each SaveRun HSETs just the entries that are new or changed
+//     since the Run was loaded (see persistedState), instead of
+//     JSON-encoding every entry on every call.
 //
-// Both costs were real and measured: see BenchmarkOnStepCompleted_LinearChain
-// in orchestrator_test.go, which is what surfaced this in the first
-// place while verifying #11's unrelated fix.
+// All of these costs were real and measured: see
+// BenchmarkOnStepCompleted_LinearChain_Redis in
+// redis_bench_integration_test.go. What remains per completion is
+// reading the run's state back (raw hash/list reads, no JSON), which
+// is linear in run size but with a small constant.
 func (s *RedisRunStore) SaveRun(ctx context.Context, run *Run) error {
 	blob := *run // shallow copy: slices/maps still point at run's own backing data, fine since nothing here mutates them
 	blob.Steps = nil
 	blob.Events = nil
 	blob.CompletedSteps = nil
 	blob.SkippedSteps = nil
+	blob.StepResults = nil
+	blob.EnqueuedSteps = nil
 
 	data, err := json.Marshal(&blob)
 	if err != nil {
 		return err
 	}
 
-	stepsData, err := json.Marshal(run.Steps)
-	if err != nil {
-		return err
+	state := run.persisted
+	if state == nil {
+		state = &persistedState{results: map[string]string{}, enqueued: map[string]string{}}
 	}
 
 	pipe := s.client.TxPipeline()
 	pipe.Set(ctx, runKey(run.ID), data, 0)
-	pipe.SetNX(ctx, runStepsKey(run.ID), stepsData, 0)
+
+	// Steps never changes after creation, so it is marshaled and sent
+	// once, not on every call.
+	if !state.stepsWritten {
+		stepsData, err := json.Marshal(run.Steps)
+		if err != nil {
+			return err
+		}
+		pipe.SetNX(ctx, runStepsKey(run.ID), stepsData, 0)
+	}
+
+	// StepResults and EnqueuedSteps live in hashes and only entries
+	// that are new or changed since this Run was loaded are written.
+	resultsDelta := diffMap(run.StepResults, state.results)
+	if len(resultsDelta) > 0 {
+		pipe.HSet(ctx, runResultsKey(run.ID), resultsDelta)
+	}
+	enqueuedDelta := diffMap(run.EnqueuedSteps, state.enqueued)
+	if len(enqueuedDelta) > 0 {
+		pipe.HSet(ctx, runEnqueuedKey(run.ID), enqueuedDelta)
+	}
 
 	if run.ParentRunID == "" {
 		score := float64(run.CreatedAt.UnixNano())
@@ -150,8 +233,41 @@ func (s *RedisRunStore) SaveRun(ctx context.Context, run *Run) error {
 		pipe.ZAdd(ctx, runsByStatusKey(run.Status), redis.Z{Score: score, Member: run.ID})
 	}
 
-	_, err = pipe.Exec(ctx)
-	return err
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+
+	// Only now that the write succeeded does the baseline advance, so a
+	// failed SaveRun is retried with the same delta.
+	for k, v := range resultsDelta {
+		state.results[k] = v.(string)
+	}
+	for k, v := range enqueuedDelta {
+		state.enqueued[k] = v.(string)
+	}
+	if !state.stepsWritten {
+		state.stepsWritten = true
+		s.steps.put(run.ID, run.Steps)
+	}
+	run.persisted = state
+	return nil
+}
+
+// diffMap returns the entries of current that are missing from, or
+// differ in, persisted, as the field/value pairs HSET wants. Entries
+// are never removed from either map anywhere in the orchestrator, so
+// there is no deletion half.
+func diffMap(current, persisted map[string]string) map[string]interface{} {
+	var delta map[string]interface{}
+	for k, v := range current {
+		if old, ok := persisted[k]; !ok || old != v {
+			if delta == nil {
+				delta = make(map[string]interface{})
+			}
+			delta[k] = v
+		}
+	}
+	return delta
 }
 
 // BackfillIndexes populates runs:by_time, runs:by_agent:* and
@@ -256,7 +372,13 @@ func (s *RedisRunStore) GetRunState(ctx context.Context, runID string) (*Run, er
 func (s *RedisRunStore) getRun(ctx context.Context, runID string, withEvents bool) (*Run, error) {
 	pipe := s.client.Pipeline()
 	blobCmd := pipe.Get(ctx, runKey(runID))
-	stepsCmd := pipe.Get(ctx, runStepsKey(runID))
+	cachedSteps, stepsCached := s.steps.get(runID)
+	var stepsCmd *redis.StringCmd
+	if !stepsCached {
+		stepsCmd = pipe.Get(ctx, runStepsKey(runID))
+	}
+	resultsCmd := pipe.HGetAll(ctx, runResultsKey(runID))
+	enqueuedCmd := pipe.HGetAll(ctx, runEnqueuedKey(runID))
 	var eventsCmd *redis.StringSliceCmd
 	if withEvents {
 		eventsCmd = pipe.LRange(ctx, runEventsKey(runID), 0, -1)
@@ -280,13 +402,47 @@ func (s *RedisRunStore) getRun(ctx context.Context, runID string, withEvents boo
 		return nil, err
 	}
 
-	if stepsData, err := stepsCmd.Bytes(); err == nil {
+	stepsWritten := false
+	if stepsCached {
+		run.Steps = cachedSteps
+		stepsWritten = true
+	} else if stepsData, err := stepsCmd.Bytes(); err == nil {
 		if err := json.Unmarshal(stepsData, &run.Steps); err != nil {
 			return nil, err
 		}
+		stepsWritten = true
+		s.steps.put(runID, run.Steps)
 	} else if err != redis.Nil {
 		return nil, err
 	}
+
+	// StepResults/EnqueuedSteps: the hashes are the source of truth. A
+	// run saved before they existed still has its entries in the blob
+	// (json.Unmarshal above populated them); those are kept, but are
+	// deliberately NOT recorded as persisted below, so the next SaveRun
+	// sees them as new and migrates them into the hashes instead of
+	// dropping them when the blob stops carrying these fields.
+	hashResults, err := resultsCmd.Result()
+	if err != nil && err != redis.Nil {
+		return nil, err
+	}
+	hashEnqueued, err := enqueuedCmd.Result()
+	if err != nil && err != redis.Nil {
+		return nil, err
+	}
+	if run.StepResults == nil {
+		run.StepResults = make(map[string]string, len(hashResults))
+	}
+	for k, v := range hashResults {
+		run.StepResults[k] = v
+	}
+	if run.EnqueuedSteps == nil {
+		run.EnqueuedSteps = make(map[string]string, len(hashEnqueued))
+	}
+	for k, v := range hashEnqueued {
+		run.EnqueuedSteps[k] = v
+	}
+	run.persisted = &persistedState{stepsWritten: stepsWritten, results: hashResults, enqueued: hashEnqueued}
 
 	run.Events = []RunEvent{}
 	if withEvents {
@@ -400,6 +556,14 @@ func runKey(runID string) string {
 
 func runStepsKey(runID string) string {
 	return fmt.Sprintf("run:%s:steps", runID)
+}
+
+func runResultsKey(runID string) string {
+	return fmt.Sprintf("run:%s:step_results", runID)
+}
+
+func runEnqueuedKey(runID string) string {
+	return fmt.Sprintf("run:%s:enqueued_steps", runID)
 }
 
 func runEventsKey(runID string) string {

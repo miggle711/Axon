@@ -311,3 +311,102 @@ func TestRedisRunStore_BackfillIndexes(t *testing.T) {
 		}
 	}
 }
+
+// TestRedisRunStore_ResultsAndEnqueuedRoundTrip covers #81: StepResults
+// and EnqueuedSteps live in hashes, are written as deltas, and a Run
+// loaded with GetRunState and saved again carries everything forward.
+func TestRedisRunStore_ResultsAndEnqueuedRoundTrip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	store := newIntegrationRunStore(t)
+	ctx := context.Background()
+	id := "rt-" + time.Now().Format("150405.000000")
+
+	run := &Run{
+		ID: id, AgentName: "rt_agent", Status: "in_progress", CreatedAt: time.Now(),
+		Steps:         []StepDefinition{{ID: "a"}, {ID: "b"}},
+		StepResults:   map[string]string{"a": "out-a"},
+		EnqueuedSteps: map[string]string{"a": "job-a"},
+	}
+	if err := store.SaveRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Load, add one result, save: only the new field should be sent.
+	loaded, err := store.GetRunState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.StepResults["a"] != "out-a" || loaded.EnqueuedSteps["a"] != "job-a" || len(loaded.Steps) != 2 {
+		t.Fatalf("round trip lost data: %+v", loaded)
+	}
+	loaded.StepResults["b"] = "out-b"
+	loaded.EnqueuedSteps["b"] = "job-b"
+	if err := store.SaveRun(ctx, loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	// The blob itself must no longer carry the maps.
+	raw, err := store.client.Get(ctx, runKey(id)).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blob map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &blob)
+	if string(blob["step_results"]) != "null" || string(blob["enqueued_steps"]) != "null" {
+		t.Errorf("blob should not carry the maps, got step_results=%s enqueued_steps=%s", blob["step_results"], blob["enqueued_steps"])
+	}
+
+	again, err := store.GetRun(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.StepResults["a"] != "out-a" || again.StepResults["b"] != "out-b" || again.EnqueuedSteps["b"] != "job-b" {
+		t.Fatalf("lost data after delta save: %+v", again)
+	}
+}
+
+// TestRedisRunStore_LegacyBlobMapsAreMigrated covers #81's migration:
+// a run saved by the old code has StepResults/EnqueuedSteps in its
+// blob and no hashes. Loading then saving it with the new code must
+// move those entries into the hashes, not silently drop them.
+func TestRedisRunStore_LegacyBlobMapsAreMigrated(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+	store := newIntegrationRunStore(t)
+	ctx := context.Background()
+	id := "legacy-maps-" + time.Now().Format("150405.000000")
+
+	legacy := &Run{
+		ID: id, AgentName: "legacy_agent", Status: "in_progress", CreatedAt: time.Now(),
+		StepResults:   map[string]string{"a": "old-a"},
+		EnqueuedSteps: map[string]string{"a": "old-job"},
+	}
+	data, _ := json.Marshal(legacy)
+	if err := store.client.Set(ctx, runKey(id), data, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := store.GetRunState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.StepResults["a"] != "old-a" || loaded.EnqueuedSteps["a"] != "old-job" {
+		t.Fatalf("legacy maps not read from blob: %+v", loaded)
+	}
+	if err := store.SaveRun(ctx, loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh store instance: no in-process state to lean on.
+	fresh := newIntegrationRunStore(t)
+	after, err := fresh.GetRunState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.StepResults["a"] != "old-a" || after.EnqueuedSteps["a"] != "old-job" {
+		t.Fatalf("legacy maps lost on first save: %+v", after)
+	}
+}
