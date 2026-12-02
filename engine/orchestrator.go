@@ -461,7 +461,7 @@ func (orchestrator *Orchestrator) OnStepCompleted(ctx context.Context, payload W
 	defer lock.Unlock()
 
 	// Retrieve the run from the store
-	run, err := orchestrator.store.GetRun(ctx, payload.RunID)
+	run, err := orchestrator.store.GetRunState(ctx, payload.RunID)
 	if err != nil {
 		log.Error("failed to retrieve run", "error", err)
 		return fmt.Errorf("failed to retrieve run: %v", err)
@@ -550,7 +550,7 @@ func (orchestrator *Orchestrator) OnStepFailed(ctx context.Context, payload Webh
 	lock.Lock()
 	defer lock.Unlock()
 
-	run, err := orchestrator.store.GetRun(ctx, payload.RunID)
+	run, err := orchestrator.store.GetRunState(ctx, payload.RunID)
 	if err != nil {
 		log.Error("failed to retrieve run", "error", err)
 		return fmt.Errorf("failed to retrieve run: %v", err)

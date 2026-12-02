@@ -16,6 +16,14 @@ type RunStore interface {
 	SaveRun(ctx context.Context, run *Run) error
 	GetRun(ctx context.Context, runID string) (*Run, error)
 
+	// GetRunState is GetRun without Events. The webhook hot path
+	// (OnStepCompleted/OnStepFailed) never reads the event log, only
+	// appends to it via AppendEvent, so fetching and JSON-decoding all
+	// n events on each of a run's n completions was O(n^2) work for
+	// nothing (#81). The returned Run's Events is empty, not the real
+	// history: callers must not SaveRun-then-trust it as complete.
+	GetRunState(ctx context.Context, runID string) (*Run, error)
+
 	// ListRuns returns top-level runs (ParentRunID == "", i.e. not a
 	// child run spawned via agent_call - see #53) newest first,
 	// optionally filtered by opts, paginated via opts.Limit/opts.Offset.
@@ -238,10 +246,21 @@ func (s *RedisRunStore) AppendSkippedSteps(ctx context.Context, runID string, st
 }
 
 func (s *RedisRunStore) GetRun(ctx context.Context, runID string) (*Run, error) {
+	return s.getRun(ctx, runID, true)
+}
+
+func (s *RedisRunStore) GetRunState(ctx context.Context, runID string) (*Run, error) {
+	return s.getRun(ctx, runID, false)
+}
+
+func (s *RedisRunStore) getRun(ctx context.Context, runID string, withEvents bool) (*Run, error) {
 	pipe := s.client.Pipeline()
 	blobCmd := pipe.Get(ctx, runKey(runID))
 	stepsCmd := pipe.Get(ctx, runStepsKey(runID))
-	eventsCmd := pipe.LRange(ctx, runEventsKey(runID), 0, -1)
+	var eventsCmd *redis.StringSliceCmd
+	if withEvents {
+		eventsCmd = pipe.LRange(ctx, runEventsKey(runID), 0, -1)
+	}
 	completedCmd := pipe.LRange(ctx, runCompletedStepsKey(runID), 0, -1)
 	skippedCmd := pipe.LRange(ctx, runSkippedStepsKey(runID), 0, -1)
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
@@ -269,17 +288,20 @@ func (s *RedisRunStore) GetRun(ctx context.Context, runID string) (*Run, error) 
 		return nil, err
 	}
 
-	eventsData, err := eventsCmd.Result()
-	if err != nil && err != redis.Nil {
-		return nil, err
-	}
-	run.Events = make([]RunEvent, 0, len(eventsData))
-	for _, raw := range eventsData {
-		var event RunEvent
-		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+	run.Events = []RunEvent{}
+	if withEvents {
+		eventsData, err := eventsCmd.Result()
+		if err != nil && err != redis.Nil {
 			return nil, err
 		}
-		run.Events = append(run.Events, event)
+		run.Events = make([]RunEvent, 0, len(eventsData))
+		for _, raw := range eventsData {
+			var event RunEvent
+			if err := json.Unmarshal([]byte(raw), &event); err != nil {
+				return nil, err
+			}
+			run.Events = append(run.Events, event)
+		}
 	}
 
 	// A run saved before this split still has its real CompletedSteps/

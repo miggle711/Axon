@@ -138,6 +138,14 @@ func (s *fakeRunStore) GetRun(ctx context.Context, runID string) (*Run, error) {
 	return &run, nil
 }
 
+func (s *fakeRunStore) GetRunState(ctx context.Context, runID string) (*Run, error) {
+	run, err := s.GetRun(ctx, runID)
+	if run != nil {
+		run.Events = []RunEvent{}
+	}
+	return run, err
+}
+
 // ListRuns mirrors RedisRunStore.ListRuns' semantics (top-level runs
 // only, newest first, filtered and paginated the same way) without
 // needing a real Redis sorted-set index, since correctness here is

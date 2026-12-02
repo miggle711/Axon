@@ -40,6 +40,10 @@ func (s *fakeRunStore) GetRun(ctx context.Context, runID string) (*engine.Run, e
 	return s.runs[runID], nil
 }
 
+func (s *fakeRunStore) GetRunState(ctx context.Context, runID string) (*engine.Run, error) {
+	return s.GetRun(ctx, runID)
+}
+
 func (s *fakeRunStore) AppendEvent(ctx context.Context, runID string, event engine.RunEvent) error {
 	if run, ok := s.runs[runID]; ok {
 		run.Events = append(run.Events, event)
