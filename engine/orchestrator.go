@@ -21,6 +21,18 @@ import (
 // without parsing error text (#54).
 var ErrInvalidAgentDefinition = errors.New("invalid agent definition")
 
+// ErrUnknownAgent is returned when a run names an agent the registry
+// doesn't have, either directly (CreateRunByName) or via an agent_call
+// step. Like ErrInvalidAgentDefinition it is the caller's mistake, so
+// the API can surface the real message instead of a generic 500 (#77).
+var ErrUnknownAgent = errors.New("unknown agent")
+
+// ErrSpawnFailed wraps every agent_call failure that is a problem with
+// the agent definitions themselves (an agent with no output_step, an
+// output_step naming no real step) rather than an infrastructure error,
+// for the same reason as ErrUnknownAgent (#77).
+var ErrSpawnFailed = errors.New("cannot spawn child run")
+
 type Orchestrator struct {
 	store       RunStore
 	queueClient *QueueClient
@@ -203,7 +215,7 @@ func (orchestrator *Orchestrator) CreateRunByName(ctx context.Context, agentName
 	}
 	definition, ok := orchestrator.agents.Get(agentName)
 	if !ok {
-		return nil, fmt.Errorf("unknown agent %q", agentName)
+		return nil, fmt.Errorf("%w %q", ErrUnknownAgent, agentName)
 	}
 	return orchestrator.createRun(ctx, definition, userInput, "", "")
 }
@@ -302,7 +314,7 @@ func (orchestrator *Orchestrator) resolveSteps(ctx context.Context, run *Run) er
 			childRun, err := orchestrator.spawnChildRun(ctx, step, run)
 			if err != nil {
 				log.Error("failed to spawn child run", "step_id", step.ID, "error", err)
-				return fmt.Errorf("failed to spawn child run for step %s: %v", step.ID, err)
+				return fmt.Errorf("failed to spawn child run for step %s: %w", step.ID, err)
 			}
 			run.EnqueuedSteps[step.ID] = "run:" + childRun.ID
 			log.Info("child run spawned", "step_id", step.ID, "child_run_id", childRun.ID)
@@ -407,12 +419,12 @@ func (orchestrator *Orchestrator) spawnChildRun(ctx context.Context, step StepDe
 	childDef, ok := orchestrator.agents.Get(step.Agent)
 	if !ok {
 		log.Error("agent_call failed: unknown agent", "agent_name", step.Agent)
-		return nil, fmt.Errorf("unknown agent %q", step.Agent)
+		return nil, fmt.Errorf("%w %q", ErrUnknownAgent, step.Agent)
 	}
 
 	if childDef.OutputStep == "" {
 		log.Error("agent_call failed: agent has no output_step set", "agent_name", step.Agent)
-		return nil, fmt.Errorf("agent %q has no output_step set, required to be called via agent_call", step.Agent)
+		return nil, fmt.Errorf("%w: agent %q has no output_step set, required to be called via agent_call", ErrSpawnFailed, step.Agent)
 	}
 	hasOutputStep := false
 	for _, s := range childDef.Steps {
@@ -423,7 +435,7 @@ func (orchestrator *Orchestrator) spawnChildRun(ctx context.Context, step StepDe
 	}
 	if !hasOutputStep {
 		log.Error("agent_call failed: output_step does not match any step ID", "agent_name", step.Agent, "output_step", childDef.OutputStep)
-		return nil, fmt.Errorf("agent %q's output_step %q does not match any step ID", step.Agent, childDef.OutputStep)
+		return nil, fmt.Errorf("%w: agent %q's output_step %q does not match any step ID", ErrSpawnFailed, step.Agent, childDef.OutputStep)
 	}
 
 	return orchestrator.createRun(ctx, childDef, resolveStepInput(step, parent), parent.ID, step.ID)
@@ -883,7 +895,7 @@ func (orchestrator *Orchestrator) enqueueOptionStep(ctx context.Context, run *Ru
 		childRun, err := orchestrator.spawnChildRun(ctx, optionStep, run)
 		if err != nil {
 			log.Error("failed to spawn child run for option step", "error", err)
-			return fmt.Errorf("failed to spawn child run for option step %s: %v", optionStep.ID, err)
+			return fmt.Errorf("failed to spawn child run for option step %s: %w", optionStep.ID, err)
 		}
 		run.EnqueuedSteps[optionStep.ID] = "run:" + childRun.ID
 		log.Info("option step spawned a child run", "child_run_id", childRun.ID)

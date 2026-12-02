@@ -181,8 +181,35 @@ func TestCreateRunHandler_UnknownAgentName(t *testing.T) {
 	body, _ := json.Marshal(map[string]string{"agent_name": "does_not_exist", "input": "hello"})
 	w := doRequest(t, server, http.MethodPost, "/runs", body)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 for an unknown agent name, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for an unknown agent name, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "does_not_exist") {
+		t.Errorf("expected the response to name the missing agent, got: %s", w.Body.String())
+	}
+}
+
+// TestCreateRunHandler_AgentCallToUnknownAgent covers #77: the
+// definition is valid, but its agent_call names an agent nobody
+// registered. That used to be a generic 500 with the real reason only
+// in the engine's log.
+func TestCreateRunHandler_AgentCallToUnknownAgent(t *testing.T) {
+	def := engine.AgentDefinition{
+		Name: "caller",
+		Steps: []engine.StepDefinition{
+			{ID: "call", Type: engine.StepTypeAgentCall, Agent: "ghost", InputTemplate: "x", DependsOn: []string{}},
+		},
+	}
+	server := newTestServer(t, engine.MapAgentRegistry{"caller": def})
+
+	body, _ := json.Marshal(map[string]string{"agent_name": "caller", "input": "hello"})
+	w := doRequest(t, server, http.MethodPost, "/runs", body)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "ghost") {
+		t.Errorf("expected the response to name the missing agent, got: %s", w.Body.String())
 	}
 }
 
