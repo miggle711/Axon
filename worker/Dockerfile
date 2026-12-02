@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 # no go.sum here: axon-worker has no external dependencies (stdlib only)
 COPY go.mod ./
